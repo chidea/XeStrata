@@ -956,6 +956,42 @@ if(STRATA_ENABLE_XE)
   strata_utf8_manifest(strata)
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec)
 
+  # the four host functions oneMKL's SYCL libraries were linked against and the intel/llvm runtime no
+  # longer exports (src/prefill/mkl_sycl_compat.cpp).  oneMath loads MKL's backend with dlopen, so those
+  # references resolve in the process's global scope: the object must be in the program, and its symbols
+  # in the program's dynamic table, which the linker keeps only when told.  The link flags are left off
+  # where the libsycl this program links already has all four, so nothing is hidden on a runtime that
+  # does not need the copies.
+  # Only on Linux and the GNU-style linker: the names are ELF asm labels and
+  # --export-dynamic-symbol is GNU-ld syntax.  Windows puts the oneAPI library
+  # folder first (gemm.cpp's add_library_dirs), which is that side's fix.
+  if(NOT WIN32 AND TARGET onemath_blas_mklgpu_obj)
+    add_library(strata_mkl_compat OBJECT src/prefill/mkl_sycl_compat.cpp)
+    target_link_libraries(strata_mkl_compat PUBLIC strata_sycl)
+    target_include_directories(strata_mkl_compat SYSTEM PRIVATE
+                               $<TARGET_PROPERTY:onemath,INTERFACE_INCLUDE_DIRECTORIES>)
+    set(_strata_mkl_compat_names
+        _ZN4sycl3_V16detail19defaultAsyncHandlerENS0_14exception_listE
+        _ZN4sycl3_V16detail19reportAdjustedRangeEimm
+        _ZN4sycl3_V16detail9half_impllsERSoRKNS2_4halfE
+        _ZN4sycl3_V13ext6oneapilsERSoRKNS2_8bfloat16E)
+    set(_strata_mkl_compat_off "")
+    find_program(STRATA_READELF NAMES readelf llvm-readelf)
+    if(STRATA_READELF AND EXISTS "${_strata_sycl_lib}/libsycl.so")
+      execute_process(COMMAND ${STRATA_READELF} --dyn-syms -W ${_strata_sycl_lib}/libsycl.so
+                      OUTPUT_VARIABLE _strata_sycl_syms ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+      foreach(_strata_compat_name IN LISTS _strata_mkl_compat_names)
+        if(NOT _strata_sycl_syms MATCHES "${_strata_compat_name}")
+          list(APPEND _strata_mkl_compat_off "-Wl,--export-dynamic-symbol=${_strata_compat_name}")
+        endif()
+      endforeach()
+    endif()
+    string(REPLACE ";" " " _strata_mkl_compat_shown "${_strata_mkl_compat_off}")
+    message(STATUS "MKL's SYCL backend: the compat symbols ${_strata_mkl_compat_shown}")
+    target_sources(strata PRIVATE $<TARGET_OBJECTS:strata_mkl_compat>)
+    target_link_options(strata PRIVATE ${_strata_mkl_compat_off})
+  endif()
+
   # the vision encoder the chat's picture reader and the image engine share (Qwen3-VL's ViT, src/core/vision.cpp), with
   # the attention and the row kernels it shares with the image engine (src/kernels/xe/image_attn.cpp, image_sdpa.cpp,
   # vision_rows.cpp), and strata-vision, the chat's picture reader that runs it on the GPU or, without --gpu, on the CPU
