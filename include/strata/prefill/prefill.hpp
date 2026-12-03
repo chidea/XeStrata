@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace strata::kernels::cpu { class ExpertPool; }
+namespace strata::kernels { struct LoopVisit; }
 namespace strata::gpu { struct Event; }
 
 namespace strata::prefill {
@@ -283,6 +284,13 @@ public:
         local_next_.bind(next);
         next_ = next != nullptr ? &local_next_ : nullptr;
     }
+    /// a cyclic layer split: paths[s] is stage s's prompt path, stage_begin[s] its first layer. the
+    /// chunk runs as ONE window that visits the stages in turn following build_loop_itinerary: each
+    /// stage thread runs its own visits (owner == stage) in order and starts the next chunk once its
+    /// last visit handed its rows on; run on the first path reads the prompt, and on_chunk stays on
+    /// the last. call after set_stage on every path, before init.
+    static void set_cyclic(const std::vector<Prefill*>& paths, const std::vector<int64_t>& stage_begin,
+                           const core::ModelGeometry& g);
     /// The previous stage in this process hands the rows of the chunk this stage reads next (pinned host memory,
     /// T x hc*n_embd floats, untouched until that chunk is read).  InProcessPrefill::chunk.
     /// STRATA_HANDOFF_PIPE: `landed` (`pieces` events of the previous stage's device) say when each row piece is in.
@@ -326,6 +334,17 @@ private:
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     gpu::Event* const* hand_ev_ = nullptr;   ///< STRATA_HANDOFF_PIPE: when each piece of them has landed (or null)
     int hand_pieces_ = 0;
+    // a cyclic split shares one Cyc across the paths (set_cyclic); this stage's own view: cyc_vis_
+    // is the visit run_impl runs, cyc_out_/cyc_mprev_out_ the pinned rows a non-head visit writes
+    // for the next stage, cyc_mprev_in_ the host rows a head visit reads the relayed m_prev from.
+    struct Cyc;
+    std::shared_ptr<Cyc> cyc_;
+    int cyc_stage_ = 0;
+    const kernels::LoopVisit* cyc_vis_ = nullptr;
+    float* cyc_out_ = nullptr;
+    float* cyc_mprev_out_ = nullptr;
+    const float* cyc_mprev_in_ = nullptr;
+    bool run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool carve(std::size_t T, void* alloc);   // the device buffers of a chunk (prefill.cpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;

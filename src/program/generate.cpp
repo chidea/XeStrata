@@ -102,6 +102,7 @@
 #include "strata/spec/spec_start.hpp"
 #include "strata/spec/window_hash.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -593,6 +594,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    std::string loop_adapter;              ///< Looped Qwen3.8-Flash-Next adapter safetensors ("" = off)
+    int loop_passes = 0;                   ///< 0 = auto (2)
+    float loop_cd_omega = 0.0f;            ///< 0 = use the adapter file's own value
 };
 
 using strata::spec::df2_default_conf;   // --draft-conf 0 (strata/spec/window_rule.hpp)
@@ -765,6 +769,11 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next adapter (.safetensors): the whole model is one block\n"
+                 "                       run --loop-passes times, CD-regularized. Serve and --split-at/--split-auto take\n"
+                 "                       a cut inside the recurrent core (the window visits the stages in turn)\n"
+                 "  --loop-passes N      passes over the recurrent core (default 2)\n"
+                 "  --loop-cd-omega W    CD regularization weight (0 = the value saved in the adapter file)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2749,6 +2758,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-rule") o.draft_rule = next("--draft-rule");
         else if (a == "--draft-fallback") o.draft_fallback = next("--draft-fallback");
         else if (a == "--draft-mtp-spec") o.draft_mtp_spec = std::max(0, (int) std::strtol(next("--draft-mtp-spec"), nullptr, 10));
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--no-spec-split") o.spec_split = false;
         else if (a == "--eos-ids") {
             std::string e;
@@ -2956,6 +2968,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: layer split across %zu GPUs: CUDA0, then CUDA%s (split %s)\n",
                      split_devs.size() + 1, devs.c_str(), o.layer_split.c_str());
     }
+    // --loop-adapter: the Looped Qwen3.8-Flash-Next recurrent core.  Load before any weight arena is sized - its
+    // LoRA workspace rides on every stage's GPU from the start - and before the split search prices layers by pass.
+    if (!o.loop_adapter.empty()) {
+        if (o.batch > 0) {
+            std::fprintf(stderr, "xestrata generate: --loop-adapter does not support --batch > 0 yet\n");
+            return 2;
+        }
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega,
+                                                strata::core::kCompiledGeometry.n_layers,
+                                                strata::core::kCompiledGeometry.n_embd, strata::core::kCompiledGeometry.hc,
+                                                loop_sum, loop_err)) {
+            std::fprintf(stderr, "xestrata generate: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "xestrata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
     // Unmeasured devices stay serial: a device model alone does not establish that pipelining is safe or faster.
     // On a B70, work queued behind a waiting window has previously stalled.
     if (o.pipeline_windows < 0) o.pipeline_windows = 0;
@@ -2969,6 +3000,7 @@ int main(int argc, char** argv) {
                         : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
                         : o.batch != 0 ? "not with --batch slots"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3)"
+                        : strata::kernels::loop_adapter().loaded() ? "not with --loop-adapter (a cut inside the recurrent core visits the stages in turn)"
                         : nullptr;
         if (off != nullptr) {
             std::fprintf(stderr, "xestrata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
@@ -4909,6 +4941,12 @@ int main(int argc, char** argv) {
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
         if (!strata::kernels::cvec_replicate(err)) {
+            std::fprintf(stderr, "xestrata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
+            return 1;
+        }
+        // --loop-adapter: the recurrent core's LoRA workspace on this device too (the weight arena was already sized
+        // for it); a cut inside the core makes every stage a core stage
+        if (strata::kernels::loop_adapter().loaded() && !strata::kernels::loop_adapter_replicate(err)) {
             std::fprintf(stderr, "xestrata generate: layer split, CUDA%d: %s\n", st.dev, err.c_str());
             return 1;
         }
@@ -7867,6 +7905,20 @@ int main(int argc, char** argv) {
         // layer split across GPUs: a prompt path per stage, each handing its chunk's rows to the next; with CUDA0's
         // loan each borrows the chunk's buffers from the end of its own GPU's cache (plan_lend chose a chunk they fit)
         std::vector<int32_t> st_lend_first(stages.size(), -1), st_lend_first_now(stages.size(), -1);
+        if (multi_gpu && !stages.empty()) {   // --loop-adapter, a cut inside the core: the paths read a chunk's visits in turn
+            std::vector<int64_t> sbeg{0};
+            sbeg.insert(sbeg.end(), split_at.begin(), split_at.end());
+            if (strata::kernels::loop_split_cyclic(sbeg)) {
+                std::vector<strata::prefill::Prefill*> paths{&sp};
+                for (size_t i = 0; i < stages.size(); ++i) {
+                    GpuStage& st = *stages[i];
+                    st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
+                    paths.push_back(&st.sp);
+                }
+                sp.set_stage(0, split_at[0], &stages[0]->sp);
+                strata::prefill::Prefill::set_cyclic(paths, sbeg, g);
+            }
+        }
         for (size_t i = 0; i < stages.size(); ++i) {
             GpuStage& st = *stages[i];
             st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
@@ -7963,6 +8015,7 @@ int main(int argc, char** argv) {
         // LAYER SPLIT, same process only.)
         strata::core::Verifier ver_same;
         SplitDrive split_drive;
+        std::vector<strata::core::Verifier::CycHop> cyc_hops;   // a cyclic split's itinerary (every stage's verifier points at it)
         auto stage_ver = [&](int st) -> strata::core::Verifier& {
             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
         };
@@ -8000,6 +8053,14 @@ int main(int argc, char** argv) {
                 }
         }
         if (n_stages > 1) {
+            // --loop-adapter with a cut inside the recurrent core: the window visits the stages in turn (a cyclic split)
+            std::vector<int64_t> stage_begin{0};
+            stage_begin.insert(stage_begin.end(), split_at.begin(), split_at.end());
+            const bool cyc_split = strata::kernels::loop_split_cyclic(stage_begin);
+            if (cyc_split && split_same) {
+                std::fprintf(stderr, "xestrata serve: --loop-adapter: a cut inside the recurrent core needs each stage on its own GPU (not --split-device 0)\n");
+                return 1;
+            }
             // STRATA_PIPED_MTP: the groups write each slot's token and proposals at hbase = group * rows-per-group, so
             // the hand-off holds every slot's rows (otherwise a window's, win_rows: 8, as before, unless it is wide)
             const int hrows = piped_mtp ? std::max<int>(win_rows, (1 + pm_drafts) * o.batch) : win_rows;
@@ -8034,6 +8095,36 @@ int main(int argc, char** argv) {
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
                 split_drive.pcie_num[st] = pcie_num_of(o.pcie_frac);
+            }
+            size_t cyc_visits = 0;
+            if (cyc_split) {
+                // one hand-in per stage, read by each of its visits but the first (the visits run one after another);
+                // a visit's hand-out is the next visit's stage's hand-in
+                const auto itin = strata::kernels::build_loop_itinerary(g.n_layers, g.qsa_interval, stage_begin);
+                const size_t hbc = (size_t) hrows * (size_t) strata::core::Verifier::cyclic_handoff_floats(g) * sizeof(float);
+                std::vector<float*> cyc_in((size_t) n_stages, nullptr);
+                for (int st = 0; st < n_stages; ++st) {
+                    const strata::core::OnDevice on(dev_of(st));
+                    float* hh = nullptr;
+                    if (!strata::gpu::alloc_host((void**) &hh, hbc)) {
+                        std::fprintf(stderr, "xestrata serve: the cyclic layer-split hand-off allocation failed\n");
+                        return 1;
+                    }
+                    std::memset(hh, 0, hbc);
+                    cyc_in[(size_t) st] = hh;
+                }
+                std::vector<std::vector<strata::kernels::LoopVisit>> per((size_t) n_stages);
+                std::vector<std::vector<float*>> outs((size_t) n_stages);
+                cyc_hops.clear();
+                for (size_t j = 0; j < itin.size(); ++j) {
+                    const int s = itin[j].owner;
+                    cyc_hops.push_back({&stage_ver(s), (int) per[(size_t) s].size()});
+                    per[(size_t) s].push_back(itin[j]);
+                    outs[(size_t) s].push_back(itin[j].head ? nullptr : cyc_in[(size_t) itin[j + 1].owner]);
+                }
+                for (int st = 0; st < n_stages; ++st)
+                    stage_ver(st).set_cyclic(std::move(per[(size_t) st]), std::move(outs[(size_t) st]), cyc_in[(size_t) st], &cyc_hops);
+                cyc_visits = itin.size();
             }
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
@@ -8096,6 +8187,10 @@ int main(int argc, char** argv) {
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "xestrata serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
+            if (cyc_split)
+                std::fprintf(stderr, "xestrata serve: layer split: the cut is inside the looped core [%d,%d): each window visits the "
+                                     "stages %zu times in turn (T=%d)\n", strata::kernels::loop_adapter().core_start,
+                             strata::kernels::loop_adapter().core_end, cyc_visits, strata::kernels::loop_adapter().num_passes);
         }
         // --pipeline-windows: the odd windows' verifiers and their hand-off (initialized before `ver`, which stays the
         // watchdog's verifier), and the drafter's own row buffer, which either parity's rows are copied into.  The

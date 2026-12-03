@@ -6,6 +6,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/runtime.hpp"
 #include "strata/kernels/cpu/pool.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/platform/env.hpp"
 #include "strata/platform/memory.hpp"
 #include <algorithm>
@@ -69,10 +70,27 @@ void enumerate_layer_splits(int64_t layers, const std::vector<double>& bandwidth
         double total = 0;
         for (double c : bandwidth) total += c;
         double acc = 0;
+        // --loop-adapter: the window runs the recurrent core's layers once per pass; the cut falls where the stages
+        // before it hold their share of that work, not of the layer count
+        const auto& lad = strata::kernels::loop_adapter();
+        auto loop_w = [&](int64_t l) -> double {
+            return lad.loaded() && l >= lad.core_start && l < lad.core_end ? (double) lad.num_passes : 1.0;
+        };
+        auto work = [&](int64_t lb, int64_t le) -> double {
+            if (!lad.loaded()) return (double) (le - lb);
+            const int64_t in_core =
+                std::max<int64_t>(0, std::min<int64_t>(le, lad.core_end) - std::max<int64_t>(lb, lad.core_start));
+            return (double) (le - lb) + (double) (lad.num_passes - 1) * (double) in_core;
+        };
         for (int i = 0; i + 1 < n; ++i) {
             acc += bandwidth[(size_t) i];
-            at[(size_t) i] = std::clamp<int64_t>((int64_t) std::llround(acc / total * (double) layers),
-                                                  i == 0 ? 2 : at[(size_t) i - 1] + 1, layers - (n - 1 - i));
+            int64_t k = (int64_t) std::llround(acc / total * (double) layers);
+            if (lad.loaded()) {   // the cut where the stages before it hold their share of the window's work
+                const double want = acc / total * work(0, layers);
+                k = 1;
+                while (k < layers && work(0, k) + 0.5 * loop_w(k) <= want) ++k;
+            }
+            at[(size_t) i] = std::clamp<int64_t>(k, i == 0 ? 2 : at[(size_t) i - 1] + 1, layers - (n - 1 - i));
         }
         visit(at);
     }
@@ -90,18 +108,24 @@ SplitPredictionResult predict_layer_split(const SplitPrediction& p, const std::v
         out.capacity[(size_t) i] = std::max<int64_t>(raw, 0);
     }
     std::vector<double> layer_held((size_t) p.layers, 0.0), layer_mass((size_t) p.layers, 0.0);
+    // --loop-adapter: a core layer runs once per pass, so its routed mass and its share of a stage's time are paid
+    // num_passes times (a cut inside the core is priced by work(), not by the layer count)
+    const auto& lad = strata::kernels::loop_adapter();
+    auto loop_w = [&](int64_t l) -> double {
+        return lad.loaded() && l >= lad.core_start && l < lad.core_end ? (double) lad.num_passes : 1.0;
+    };
     std::vector<bool> full(p.order.size(), false);
     for (size_t r = 0; r < p.profile.size(); ++r) {
         const int64_t l = p.profile[r].first;
         const double mass = p.mass.empty() ? 1.0 : p.mass[r];
-        layer_mass[(size_t) l] += mass;
+        layer_mass[(size_t) l] += mass * loop_w(l);
         int st = 0;
         while (st + 1 < nst && l >= cuts[(size_t) st]) ++st;
         if (full[(size_t) st]) continue;
         const int64_t c = p.cost(l, p.profile[r].second);
         if (out.used[(size_t) st] + c > out.capacity[(size_t) st]) { full[(size_t) st] = true; continue; }
         out.used[(size_t) st] += c;
-        layer_held[(size_t) l] += mass;
+        layer_held[(size_t) l] += mass * loop_w(l);
         ++out.held;
     }
     double hand = 0, all = 0, kept = 0;
@@ -113,9 +137,9 @@ SplitPredictionResult predict_layer_split(const SplitPrediction& p, const std::v
         const int d = p.order[(size_t) st];
         const double hit = layer_mass[(size_t) l] > 0 ? layer_held[(size_t) l] / layer_mass[(size_t) l] : 1.0;
         const double experts = p.experts_per_row * p.rows * p.blob_bytes(l);
-        stage_ms[(size_t) st] += p.dense_layer / p.gpu_bw[(size_t) d] +
+        stage_ms[(size_t) st] += loop_w(l) * (p.dense_layer / p.gpu_bw[(size_t) d] +
                                  std::max(experts * hit / p.gpu_bw[(size_t) d],
-                                          experts * (1.0 - hit) * p.tail_keep / p.cpu_bw * p.link_scale[(size_t) d]);
+                                          experts * (1.0 - hit) * p.tail_keep / p.cpu_bw * p.link_scale[(size_t) d]));
         all += layer_mass[(size_t) l];
         kept += layer_held[(size_t) l];
     }

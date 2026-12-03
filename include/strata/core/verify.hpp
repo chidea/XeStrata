@@ -30,6 +30,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/moe_window.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 
@@ -243,6 +244,33 @@ public:
     }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
+    /// floats per token in a cyclic split's hand-off: the residual hand-off, then the relayed m_prev
+    /// (hc x n_embd), which carries the looped core's recurrence across the cut.
+    static int64_t cyclic_handoff_floats(const ModelGeometry& g) { return handoff_floats(g) + (int64_t) g.hc * g.n_embd; }
+
+    /// one hop of a cyclic window: run this stage's visit `visit`, then hand the window to the next
+    /// entry of the hops list (set_cyclic).
+    struct CycHop {
+        Verifier* ver = nullptr;
+        int visit = 0;
+    };
+    /// a cyclic layer split: this stage's own visits (build_loop_itinerary, owner == stage), run as
+    /// ONE window that visits the stages in turn instead of each stage once per window. every visit
+    /// but the first reads its rows from hand_in (sized by cyclic_handoff_floats rows: the relayed
+    /// m_prev is part of it), every visit but the last writes its residual to hand_out[j].
+    /// `run` on the first stage runs the whole itinerary; commit and the tap gather follow the
+    /// physical chain as usual. set after set_stage, before init; overlapped hand-offs and pipelined
+    /// windows do not run on a cyclic split.
+    void set_cyclic(std::vector<strata::kernels::LoopVisit> visits, std::vector<float*> hand_out,
+                    const float* hand_in, const std::vector<CycHop>* hops) {
+        cyc_visits_ = std::move(visits);
+        cyc_out_ = std::move(hand_out);
+        hand_in_ = hand_in;
+        cyc_hops_ = hops;
+        cyc_graphs_.assign(cyc_visits_.size(), CycGraphs{});
+        cyc_loaded_ = 0;
+    }
+    bool cyclic() const { return cyc_hops_ != nullptr; }
     /// The previous stage in this process wrote rows [row0, row0 + n) of its hand-off `from`: they become this stage's
     /// (copied into its own hand-off when it has one: a stage on another GPU).  InProcessStage::rows.
     void accept_rows(const float* from, int row0, int n);
@@ -543,6 +571,26 @@ private:
     float* hand_out_ = nullptr;
     StageLink* next_ = nullptr;          ///< set_next: the next stage, through this link only
     InProcessStage local_next_;
+    // set_cyclic: this stage's visits, their hand-offs, the shared hops list, the visit being recorded
+    // or run, and each visit's window graphs — cyc_select swaps a visit's graphs into
+    // exec_ / exec_res_ / segs_ / commit_exec_ so the next visit's window captures and launches its own.
+    struct CycGraphs {
+        strata::gpu::Graph* exec[strata::kernels::kWindowMaxT + 1] = {};
+        strata::gpu::Graph* exec_res[strata::kernels::kWindowMaxT + 1] = {};
+        std::vector<strata::gpu::Graph*> segs[strata::kernels::kWindowMaxT + 1];
+        strata::gpu::Graph* commit_exec = nullptr;
+    };
+    std::vector<strata::kernels::LoopVisit> cyc_visits_;
+    std::vector<float*> cyc_out_;
+    const std::vector<CycHop>* cyc_hops_ = nullptr;
+    std::vector<CycGraphs> cyc_graphs_;
+    int cyc_loaded_ = 0;      ///< visits whose graphs are swapped into exec_ (cyc_select)
+    int cyc_visit_ = 0;       ///< the visit being recorded / run / committed
+    int cyc_hop_ = 0;         ///< this window's hop within *cyc_hops_
+    bool cyc_entered_ = false; ///< this window's hop is armed for the megakernel retry
+    void cyc_select(int visit);                                      ///< verify.cpp: swap in a visit's graphs
+    std::vector<strata::kernels::LoopStep> cyc_owner_steps() const;  ///< the steps of this stage's visits
+
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     bool capture_commit(std::string& err);
     bool record_window(int T, strata::gpu::Stream cs, std::string& err);
@@ -625,6 +673,8 @@ private:
     size_t arena_bytes_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *R_m0_ = nullptr;  // looped adapter residual checkpoints
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;   // looped adapter GDN a/b LoRA scratch
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     float *qkv_L_ = nullptr, *h_L_ = nullptr, *gate_L_ = nullptr, *beta_L_ = nullptr;   // per GDN layer

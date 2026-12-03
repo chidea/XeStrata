@@ -38,6 +38,7 @@ const char* const kQwen38Only[] = {
     "--logits-stride", "--graph-only", "--no-capture", "--no-token-graph", "--no-pool",
     "--no-hit-poke", "--no-publish-kernel", "--no-split-rows", "--sync-every-layer", "--pcie-mode",
     "--batch-cpu-split",
+    "--loop-adapter", "--loop-passes", "--loop-cd-omega",
 };
 
 bool listed(const char* const* first, const char* const* last, const std::string& name) {

@@ -460,7 +460,7 @@ if(STRATA_ENABLE_XE)
                                     src/kernels/xe/kv_q8.cpp src/kernels/xe/kv_q4.cpp src/kernels/xe/kv_tcq.cpp
                                     src/kernels/xe/qsa_decode_attn.cpp src/kernels/xe/kv_stream.cpp
                                     src/kernels/xe/gdn.cpp src/kernels/xe/gr.cpp src/kernels/xe/fused_gr.cpp
-                                    src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp
+                                    src/kernels/xe/cvec.cpp src/kernels/xe/verify_kernels.cpp src/kernels/xe/loop_adapter.cpp
                                     src/kernels/xe/s_gemv.cpp src/kernels/xe/s2_gemv.cpp
                                     src/kernels/xe/shared_expert.cpp src/kernels/xe/sampler.cpp
                                     src/kernels/sampler_host.cpp

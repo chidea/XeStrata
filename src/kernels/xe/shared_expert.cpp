@@ -16,6 +16,7 @@
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/kernels/loop_adapter.hpp"   // the LoRA hooks on the shared expert's projections
 #include "strata/core/runtime.hpp"
 #include "device_caps.hpp"
 #define STRATA_DEVICE_ARCH_TAG_TU xe_shared_expert
@@ -68,10 +69,17 @@ void sigmoid_scale_rows(sycl::queue& q, float* out, const float* g, int n, int n
 
 bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1) {
+                         int64_t n_ff, void* stream, bool gate_later, bool g_ready, const void* x_q8_1,
+                         int loop_pass, int64_t loop_layer) {
     if (n_tok < 1 || n_tok > kWindowMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..16 tokens, native weights, scratch and a stream");
     auto& q = queue_for(stream);
+    // the LoRA hooks run only when the caller names the loop pass and layer, and only on the passes that carry one;
+    // gate/up follow the whole-expert bit, the down projection decides alone
+    const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 &&
+                             strata::kernels::loop_adapter().has_sh_lora(loop_pass, loop_layer);
+    const bool has_down_lora = has_sh_lora && strata::kernels::loop_adapter().has_lora(
+                                 loop_pass, loop_layer, strata::kernels::LoopTarget::kShDown);
     const void* xq = x_q8_1;
     if (xq == nullptr) {
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
@@ -88,18 +96,28 @@ bool shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_mmvq(nw.gate_type, nw.gate_data, xq, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, xq, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+    if (has_sh_lora) {   // the gate/up rows before the SwiGLU reads them
+        strata::kernels::loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer,
+                                       strata::kernels::LoopTarget::kShGate, (int) n_tok, stream);
+        strata::kernels::loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer,
+                                       strata::kernels::LoopTarget::kShUp, (int) n_tok, stream);
+    }
     // the SwiGLU and its q8_1 image in one launch (upstream be7889ed); STRATA_VERIFY_QDEDUP=0: two
     static const bool fused_q8 = [] {
         const char* v = strata::env_get("VERIFY_QDEDUP");
         return v == nullptr || std::strtol(v, nullptr, 10) != 0;
     }();
-    if (fused_q8) {
+    // the fused SwiGLU leaves only the q8_1 image: with a down LoRA keep the float rows (in `gate`) for it to read
+    if (!has_down_lora && fused_q8) {
         native_swiglu_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu(q, gate, up, gate, (int) (n_ff * n_tok));
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (has_down_lora)   // (the float SwiGLU rows `gate` holds from the unfused path, into the FP32 result)
+        strata::kernels::loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer,
+                                       strata::kernels::LoopTarget::kShDown, (int) n_tok, stream);
     static const bool batch = [] { const char* v = strata::env_get("DEC_BATCH"); return v == nullptr || std::strtol(v, nullptr, 10) != 0; }();
     if (g_ready) {
         // the router's launch computed the raw gates
